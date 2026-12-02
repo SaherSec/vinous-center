@@ -1,4 +1,4 @@
-app-name = COSMIC Áruház
+app-name = Vinous Center
 comment = Alkalmazásáruház a COSMIC asztali környezethez
 keywords = applikációk;bolt;szoftver;tároló;források;telepítés;eltávolítás;hozzáadás;frissítés;csomagkezelő;alkalmazások;programok;Flatpak;
 back = Vissza

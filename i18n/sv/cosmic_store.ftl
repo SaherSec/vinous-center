@@ -1,4 +1,4 @@
-app-name = COSMIC Butik
+app-name = Vinous Center
 comment = Programbutik för skrivbordsmiljön COSMIC
 keywords = App;Paket;Program;Programvara;Butik;Handla;Förråd;Källa;Installera;Avinstallera;Lägg till;Ta bort;Uppdatera;Uppgradera;Flatpak;
 back = Bakåt

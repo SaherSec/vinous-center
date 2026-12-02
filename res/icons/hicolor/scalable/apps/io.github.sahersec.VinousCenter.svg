@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>Vinous Center</title>
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3d4247"/>
+      <stop offset="1" stop-color="#33383d"/>
+    </linearGradient>
+  </defs>
+  <path d="M44 46V36a20 20 0 0 1 40 0v10" fill="none" stroke="#8b9198" stroke-width="7" stroke-linecap="round"/>
+  <path d="M22 44a6 6 0 0 1 6-5.5h72a6 6 0 0 1 6 5.5l5 60a8 8 0 0 1-8 8.5H25a8 8 0 0 1-8-8.5z" fill="url(#body)" stroke="#8b9198" stroke-opacity=".45" stroke-width="2"/>
+  <path d="M21.5 52l.7-8a6 6 0 0 1 5.9-5.5h72a6 6 0 0 1 5.9 5.5l.7 8z" fill="#a02f46"/>
+  <path d="M64 64v30M51 82l13 13 13-13" fill="none" stroke="#a02f46" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

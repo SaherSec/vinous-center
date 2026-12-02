@@ -1,5 +1,6 @@
 name := 'cosmic-store'
-export APPID := 'com.system76.CosmicStore'
+bin-name := 'vinous-center'
+export APPID := 'io.github.sahersec.VinousCenter'
 
 rootdir := ''
 prefix := '/usr'
@@ -9,8 +10,8 @@ base-dir := absolute_path(clean(rootdir / prefix))
 export INSTALL_DIR := base-dir / 'share'
 
 cargo-target-dir := env('CARGO_TARGET_DIR', 'target')
-bin-src := cargo-target-dir / 'release' / name
-bin-dst := base-dir / 'bin' / name
+bin-src := cargo-target-dir / 'release' / bin-name
+bin-dst := base-dir / 'bin' / bin-name
 
 desktop := APPID + '.desktop'
 desktop-src := 'target/xdgen' / desktop
@@ -64,7 +65,7 @@ dev *args:
 
 # Run with debug logs
 run *args:
-    env RUST_LOG=cosmic_store=info RUST_BACKTRACE=full cargo run --release {{args}}
+    env RUST_LOG=vinous_center=info RUST_BACKTRACE=full cargo run --release {{args}}
 
 # Installs files
 install:

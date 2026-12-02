@@ -3,6 +3,14 @@ name = "cosmic-store"
 version = "1.11.0"
 edition = "2024"
 rust-version = "1.90"
+license = "GPL-3.0-only"
+
+# Vinous Center: the program is vinous-center; the package keeps upstream's
+# name (cosmic-store), so its translations and merges from upstream stay as
+# they are.
+[[bin]]
+name = "vinous-center"
+path = "src/main.rs"
 
 [dependencies]
 chrono = "0.4"
@@ -57,7 +65,7 @@ switcheroo-control = { git = "https://github.com/pop-os/dbus-settings-bindings",
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
 default-features = false
-features = ["multi-window", "tokio", "winit"]
+features = ["about", "multi-window", "tokio", "winit"]
 
 [build-dependencies]
 xdgen = "0.1"

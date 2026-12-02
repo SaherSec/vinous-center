@@ -1,4 +1,4 @@
-app-name = COSMICin sovelluskauppa
+app-name = Vinous Center
 back = Takaisin
 cancel = Peru
 check-for-updates = Tarkista päivitykset

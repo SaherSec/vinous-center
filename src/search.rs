@@ -71,7 +71,10 @@ pub struct CachedExploreResults {
 
 impl CachedExploreResults {
     fn cache_path() -> Option<std::path::PathBuf> {
-        dirs::cache_dir().map(|p| p.join("cosmic-store").join("explore_cache.bin.zst"))
+        dirs::cache_dir().map(|p| {
+            p.join("io.github.sahersec.VinousCenter")
+                .join("explore_cache.bin.zst")
+        })
     }
 
     pub fn load() -> Option<Self> {

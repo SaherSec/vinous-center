@@ -1,4 +1,4 @@
-app-name = COSMIC дүкені
+app-name = Vinous Center
 back = Артқа
 cancel = Бас тарту
 check-for-updates = Жаңартуларды тексеру

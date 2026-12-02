@@ -1,4 +1,4 @@
-app-name = Store COSMIC
+app-name = Vinous Center
 back = Retour
 cancel = Annuler
 check-for-updates = Rechercher des mises à jour

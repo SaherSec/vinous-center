@@ -1,4 +1,4 @@
-app-name = COSMIC Store
+app-name = Vinous Center
 back = Tilbage
 cancel = Afbryd
 check-for-updates = Søg efter opdateringer

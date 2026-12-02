@@ -1,4 +1,4 @@
-app-name = COSMIC Store
+app-name = Vinous Center
 back = Terug
 cancel = Annuleren
 install = Installeren

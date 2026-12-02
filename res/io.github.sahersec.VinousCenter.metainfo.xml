@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.sahersec.VinousCenter</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer_name>Vinous OS</developer_name>
+  <url type="homepage">https://github.com/SaherSec/vinous-center</url>
+  <url type="bugtracker">https://github.com/SaherSec/vinous-center/issues</url>
+  <name>Vinous Center</name>
+  <summary>App center for Vinous OS</summary>
+  <description>
+    <p>App center for Vinous OS, a fork of COSMIC Store by System76.</p>
+  </description>
+  <keywords>
+    <keyword>App</keyword>
+    <keyword>Software</keyword>
+    <keyword>Store</keyword>
+    <keyword>Shop</keyword>
+  </keywords>
+  <launchable type="desktop-id">io.github.sahersec.VinousCenter.desktop</launchable>
+  <icon type="stock">io.github.sahersec.VinousCenter</icon>
+  <provides>
+    <id>com.system76.CosmicApplication</id>
+    <binaries>
+      <binary>vinous-center</binary>
+    </binaries>
+    <mimetypes>
+      <mimetype>application/x-debian-package</mimetype>
+      <mimetype>application/vnd.debian.binary-package</mimetype>
+      <mimetype>application/vnd.flatpak.ref</mimetype>
+    </mimetypes>
+  </provides>
+</component>

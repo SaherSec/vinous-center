@@ -1,4 +1,4 @@
-app-name = Loja de Aplicativos
+app-name = Vinous Center
 comment = Loja de aplicativos do ambiente COSMIC
 back = Voltar
 cancel = Cancelar

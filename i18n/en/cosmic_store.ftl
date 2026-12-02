@@ -1,5 +1,5 @@
-app-name = COSMIC Store
-comment = Application store for the COSMIC desktop
+app-name = Vinous Center
+comment = App center for Vinous OS
 keywords = App;Package;Program;Software;Store;Shop;Repository;Source;Install;Uninstall;Add;Remove;Update;Upgrade;Flatpak;
 back = Back
 by-name = By {$name}
@@ -156,3 +156,8 @@ theme = Theme
 match-desktop = Match desktop
 dark = Dark
 light = Light
+
+# Vinous Center: About page
+about = About
+repository = Repository
+support = Support

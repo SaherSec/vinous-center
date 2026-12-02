@@ -1,4 +1,4 @@
-app-name = Stóras COSMIC
+app-name = Vinous Center
 back = Ar ais
 cancel = Cealaigh
 check-for-updates = Seiceáil do nuashonruithe

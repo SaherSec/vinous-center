@@ -1,4 +1,4 @@
-app-name = COSMIC Store
+app-name = Vinous Center
 comment = App Store di COSMIC
 keywords = Applicazioni;Software;Store;
 back = Indietro

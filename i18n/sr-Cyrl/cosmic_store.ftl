@@ -1,4 +1,4 @@
-app-name = COSMIC Продавница
+app-name = Vinous Center
 back = Назад
 cancel = Прекини
 check-for-updates = Проверите ажурирања

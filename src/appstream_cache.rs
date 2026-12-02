@@ -191,7 +191,7 @@ impl AppstreamCache {
 
     /// Directory where cache should be stored
     fn cache_dir(&self, cache_name: &str) -> Option<PathBuf> {
-        dirs::cache_dir().map(|x| x.join("cosmic-store").join(cache_name))
+        dirs::cache_dir().map(|x| x.join("io.github.sahersec.VinousCenter").join(cache_name))
     }
 
     /// Versioned filename of cache

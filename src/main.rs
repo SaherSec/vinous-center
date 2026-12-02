@@ -368,6 +368,7 @@ pub enum Message {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContextPage {
+    About,
     Operations,
     ReleaseNotes(usize, String),
     Repositories,
@@ -478,6 +479,7 @@ pub struct App {
     /// Prevents multiple instances of `App::update_apps()` tasks
     pub update_apps_scheduled: bool,
     pub uninstall_purge_data: bool,
+    pub about: widget::about::About,
 }
 
 impl App {
@@ -2107,7 +2109,7 @@ impl Application for App {
     type Message = Message;
 
     /// The unique application ID to supply to the window manager.
-    const APP_ID: &'static str = "com.system76.CosmicStore";
+    const APP_ID: &'static str = "io.github.sahersec.VinousCenter";
 
     fn core(&self) -> &Core {
         &self.core
@@ -2195,6 +2197,26 @@ impl Application for App {
             update_apps_scheduled: false,
             update_apps_in_progress: false,
             uninstall_purge_data: false,
+            about: widget::about::About::default()
+                .name(fl!("app-name"))
+                .icon(widget::icon::from_name(Self::APP_ID))
+                .version(env!("CARGO_PKG_VERSION"))
+                .author("Vinous OS")
+                .comments(fl!("comment"))
+                .license("GPL-3.0-only")
+                .license_url("https://spdx.org/licenses/GPL-3.0-only")
+                // A fork of COSMIC Store; upstream's authors are credited.
+                .developers([("System76 (COSMIC Store)", "info@system76.com")])
+                .links([
+                    (
+                        fl!("repository"),
+                        "https://github.com/SaherSec/vinous-center",
+                    ),
+                    (
+                        fl!("support"),
+                        "https://github.com/SaherSec/vinous-center/issues",
+                    ),
+                ]),
         };
 
         // Load cached explore results for instant display
@@ -2337,6 +2359,11 @@ impl Application for App {
         }
 
         Some(match &self.context_page {
+            ContextPage::About => context_drawer::about(
+                &self.about,
+                |url| Message::LaunchUrl(url.to_string()),
+                Message::ToggleContextPage(ContextPage::About),
+            ),
             ContextPage::Operations => context_drawer::context_drawer(
                 self.operations(),
                 Message::ToggleContextPage(ContextPage::Operations),
@@ -2609,6 +2636,15 @@ impl Application for App {
                 }
 
                 widgets.push(manage_repositories.into());
+                widgets.push(
+                    widget::tooltip(
+                        widget::button::icon(widget::icon::from_name("help-about-symbolic"))
+                            .on_press(Message::ToggleContextPage(ContextPage::About)),
+                        widget::text(fl!("about")),
+                        widget::tooltip::Position::Bottom,
+                    )
+                    .into(),
+                );
                 widgets
             }
             Mode::GStreamer { .. } => Vec::new(),

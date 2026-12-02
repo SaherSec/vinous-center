@@ -1,4 +1,4 @@
-app-name = Toko COSMIC
+app-name = Vinous Center
 back = Kembali
 cancel = Batalkan
 check-for-updates = Periksa pembaruan

@@ -1,4 +1,4 @@
-app-name = Sklep COSMIC
+app-name = Vinous Center
 comment = Sklep z aplikacjami dla środowiska COSMIC
 keywords = Aplikacje;Soft;Oprogramowanie;Sklep;Flatpak;Repozytorium;Dodaj;Usuń;Aktualizuj;Paczka;Program;Odinstaluj;Zainstaluj;
 back = Powrót

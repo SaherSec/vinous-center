@@ -1,4 +1,4 @@
-app-name = متجر COSMIC
+app-name = Vinous Center
 comment = متجر تطبيقات لسطح مكتب COSMIC
 keywords = متجر;تطبيق;تطبيقات;برامج;
 back = ارجع

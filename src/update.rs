@@ -680,7 +680,9 @@ impl App {
 
                                 #[cfg(target_os = "linux")]
                                 {
-                                    // Use the dialog ID to make it float
+                                    // Use the dialog ID to make it float (COSMIC's
+                                    // tiling exceptions name COSMIC Store's dialog,
+                                    // so Vinous Center keeps its ID)
                                     settings.platform_specific.application_id =
                                         "com.system76.CosmicStoreDialog".to_string();
                                 }

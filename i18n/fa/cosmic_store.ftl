@@ -1,4 +1,4 @@
-app-name = فروشگاه برنامه کازمیک
+app-name = Vinous Center
 back = بازگشت
 cancel = لغو
 check-for-updates = بازبینی بروزرسانی ها
