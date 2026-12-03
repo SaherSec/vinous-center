@@ -44,6 +44,9 @@ flate2 = "1"
 libc = "0.2"
 sys-locale = "0.3"
 serde_yaml = "0.9"
+# nix feature (Vinous): the shipped index and /etc/nixos/vinous.toml
+serde_json = "1"
+toml = "1"
 # fast cache
 atomicwrites = { git = "https://github.com/jackpot51/rust-atomicwrites" }
 bitcode = { version = "0.6", features = ["serde"] }
@@ -77,6 +80,7 @@ default = [
     "desktop-systemd-scope",
     "flatpak",
     "logind",
+    "nix",
     "notify",
     "single-instance",
     "wgpu",
@@ -93,6 +97,9 @@ desktop = [
 desktop-systemd-scope = ["desktop", "libcosmic/desktop-systemd-scope"]
 flatpak = ["dep:libflatpak", "xdg-portal"]
 logind = ["dep:logind-zbus", "dep:zbus"]
+# Vinous: Nix apps from the shipped index, installed system-wide through
+# vinous-center-helper (pkexec)
+nix = []
 notify = ["dep:notify-rust"]
 packagekit = ["dep:packagekit-zbus"]
 pkgar = []

@@ -14,7 +14,8 @@ use cosmic::{
     theme, widget,
 };
 
-use crate::backend::{BackendName, Backends};
+use crate::app_info::AppKind;
+use crate::backend::{BackendName, Backends, NIX_CLI_CATEGORY, NIX_SOURCE_ID};
 use crate::explore::ExplorePage;
 use crate::{CARD_TEXT_WIDTH, app_id::AppId};
 use crate::{ICON_SIZE_SEARCH, MAX_RESULTS, Message};
@@ -321,4 +322,55 @@ impl SearchResult {
     pub fn card_height(spacing: &cosmic_theme::Spacing) -> f32 {
         21.0 + 21.0 + (spacing.space_xxs as f32) + 17.0 + (spacing.space_xxs as f32) * 2.0
     }
+}
+
+/// The weight of `info` for a text search (lower is better), or None when it
+/// doesn't match. Vinous: Nix packages without a desktop entry (command-line
+/// tools) match only with `nix_cli_tools` on.
+pub fn text_search_weight(
+    regex: &regex::Regex,
+    info: &AppInfo,
+    nix_cli_tools: bool,
+) -> Option<i64> {
+    if !matches!(info.kind, AppKind::DesktopApplication) {
+        return None;
+    }
+    if !nix_cli_tools
+        && info.source_id == NIX_SOURCE_ID
+        && info.categories.iter().any(|c| c == NIX_CLI_CATEGORY)
+    {
+        return None;
+    }
+    //TODO: improve performance
+    let stats_weight = |weight: i64| -> i64 {
+        //TODO: make sure no overflows
+        (weight << 56) - (info.monthly_downloads as i64)
+    };
+
+    //TODO: fuzzy match (nucleus-matcher?)
+    let regex_weight = |string: &str, weight: i64| -> Option<i64> {
+        let mat = regex.find(string)?;
+        if mat.range().start == 0 {
+            if mat.range().end == string.len() {
+                // String equals search phrase
+                Some(stats_weight(weight))
+            } else {
+                // String starts with search phrase
+                Some(stats_weight(weight + 1))
+            }
+        } else {
+            // String contains search phrase
+            Some(stats_weight(weight + 2))
+        }
+    };
+    if let Some(weight) = regex_weight(&info.name, 0) {
+        return Some(weight);
+    }
+    if let Some(weight) = regex_weight(&info.summary, 3) {
+        return Some(weight);
+    }
+    if let Some(weight) = regex_weight(&info.description, 6) {
+        return Some(weight);
+    }
+    None
 }

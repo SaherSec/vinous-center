@@ -242,7 +242,16 @@ impl App {
         }
 
         let mut buttons = Vec::with_capacity(2);
-        if let Some(progress) = progress_opt {
+        // Vinous: vinous.toml doesn't parse (or names something unknown): no
+        // Nix install or remove until it is fixed; say why.
+        let nix_blocked = if selected_backend_name == BackendName::Nix {
+            self.nix_blocked()
+        } else {
+            None
+        };
+        if let (None, Some(blocked)) = (progress_opt, nix_blocked) {
+            buttons.push(widget::text::body(blocked).into());
+        } else if let Some(progress) = progress_opt {
             //TODO: get height from theme?
             buttons.push(
                 widget::determinate_linear(progress)
@@ -820,9 +829,23 @@ impl App {
                     //TODO: paging or dynamic load
                     let results_len = cmp::min(results.len(), MAX_RESULTS);
 
-                    let mut column = widget::column::with_capacity(2)
+                    let mut column = widget::column::with_capacity(4)
                         .spacing(space_xxs)
                         .width(Length::Fill);
+                    // Vinous: Nix search shows desktop apps; this switch adds
+                    // the command-line tools
+                    if self.backends.contains_key(&BackendName::Nix) {
+                        column = column.push(
+                            widget::settings::section().add(
+                                widget::settings::item::builder(fl!("nix-cli-tools"))
+                                    .description(fl!("nix-cli-tools-description"))
+                                    .toggler(self.config.nix_cli_tools, Message::NixCliTools),
+                            ),
+                        );
+                        if let Some(blocked) = self.nix_blocked() {
+                            column = column.push(widget::text::body(blocked));
+                        }
+                    }
                     //TODO: back button?
                     if results.is_empty() {
                         column = column.push(widget::text::body(fl!(
@@ -965,6 +988,9 @@ impl App {
                             widget::container(widget::text::title2(NavPage::Installed.title()))
                                 .padding(title_padding),
                         );
+                        if let Some(blocked) = self.nix_blocked() {
+                            column = column.push(widget::text::body(blocked));
+                        }
                         match &self.installed_results {
                             Some(installed) => {
                                 if installed.is_empty() {

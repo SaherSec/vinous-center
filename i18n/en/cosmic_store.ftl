@@ -161,3 +161,11 @@ light = Light
 about = About
 repository = Repository
 support = Support
+
+## Vinous: Nix apps
+cancelling = Cancelling…
+show-log = Show log
+hide-log = Hide log
+nix-cli-tools = Command-line tools
+nix-cli-tools-description = Also show Nix packages without a desktop entry
+nix-uninstall-warning = {$name} is removed for everyone on this computer. Your files stay.

@@ -69,7 +69,10 @@ mod localize;
 #[cfg(feature = "logind")]
 mod logind;
 
-use operation::{Operation, OperationKind, RepositoryAdd, RepositoryRemove, RepositoryRemoveError};
+use operation::{
+    CancelToken, Operation, OperationKind, OperationUpdate, RepositoryAdd, RepositoryRemove,
+    RepositoryRemoveError,
+};
 mod operation;
 
 use priority::priority;
@@ -102,6 +105,8 @@ pub const ICON_SIZE_PACKAGE: u16 = 64;
 pub const ICON_SIZE_DETAILS: u16 = 128;
 pub const MAX_GRID_WIDTH: f32 = 1600.0;
 pub const MAX_RESULTS: usize = 100;
+/// Vinous: at most this many log lines are kept per operation.
+pub const OPERATION_LOG_LINES: usize = 5000;
 
 #[derive(Debug, Default, Parser)]
 struct Cli {
@@ -324,6 +329,14 @@ pub enum Message {
     PendingDismiss,
     PendingError(u64, String),
     PendingProgress(u64, f32),
+    /// Vinous: activity, log line or whether Cancel is offered
+    PendingUpdate(u64, OperationUpdate),
+    /// Vinous: Cancel (the backend decides; Nix: only before the switch)
+    PendingCancel(u64),
+    /// Vinous: show or hide an operation's log
+    ToggleOperationLog(u64),
+    /// Vinous: the "Command-line tools" switch of Nix search
+    NixCliTools(bool),
     RepositoryAdd(BackendName, Vec<RepositoryAdd>),
     RepositoryAddDialog(BackendName),
     RepositoryRemove(BackendName, Vec<RepositoryRemove>),
@@ -426,6 +439,16 @@ pub struct Selected {
     pub addons_view_more: bool,
 }
 
+/// Vinous: what the progress view shows of an operation besides its bar.
+#[derive(Clone, Debug, Default)]
+pub struct OperationStatus {
+    pub activity: String,
+    pub log: VecDeque<String>,
+    pub cancellable: bool,
+    pub cancel: CancelToken,
+    pub show_log: bool,
+}
+
 /// The [`App`] stores application-specific state.
 pub struct App {
     pub core: Core,
@@ -449,6 +472,7 @@ pub struct App {
     pub progress_operations: BTreeSet<u64>,
     pub complete_operations: BTreeMap<u64, Operation>,
     pub failed_operations: BTreeMap<u64, (Operation, f32, String)>,
+    pub operation_status: BTreeMap<u64, OperationStatus>,
     pub repos_changing: Vec<(BackendName, String, bool)>,
     pub scrollable_id: widget::Id,
     pub scroll_views: HashMap<ScrollContext, scrollable::Viewport>,
@@ -569,6 +593,7 @@ impl App {
         self.pending_operation_id += 1;
         self.progress_operations.insert(id);
         self.pending_operations.insert(id, (operation, 0.0));
+        self.operation_status.insert(id, OperationStatus::default());
     }
 
     fn generic_search<F: Fn(&AppId, &AppInfo, bool) -> Option<i64> + Send + Sync>(
@@ -778,7 +803,9 @@ impl App {
             }
             ExplorePage::PopularApps => {
                 Self::generic_search(apps, backends, |_id, info, _installed| {
-                    if !matches!(info.kind, AppKind::DesktopApplication) {
+                    if !matches!(info.kind, AppKind::DesktopApplication)
+                        || info.source_id == backend::NIX_SOURCE_ID
+                    {
                         return None;
                     }
                     Some(-(info.monthly_downloads as i64))
@@ -805,7 +832,9 @@ impl App {
             }
             ExplorePage::RecentlyUpdated => {
                 Self::generic_search(apps, backends, |id, info, _installed| {
-                    if !matches!(info.kind, AppKind::DesktopApplication) {
+                    if !matches!(info.kind, AppKind::DesktopApplication)
+                        || info.source_id == backend::NIX_SOURCE_ID
+                    {
                         return None;
                     }
                     // Finds the newest release and sorts from newest to oldest
@@ -1061,47 +1090,14 @@ impl App {
         };
         let apps = self.apps.clone();
         let backends = self.backends.clone();
+        let nix_cli_tools = self.config.nix_cli_tools;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
                     let results =
                         Self::generic_search(&apps, &backends, |_id, info, _installed| {
-                            if !matches!(info.kind, AppKind::DesktopApplication) {
-                                return None;
-                            }
-                            //TODO: improve performance
-                            let stats_weight = |weight: i64| -> i64 {
-                                //TODO: make sure no overflows
-                                (weight << 56) - (info.monthly_downloads as i64)
-                            };
-
-                            //TODO: fuzzy match (nucleus-matcher?)
-                            let regex_weight = |string: &str, weight: i64| -> Option<i64> {
-                                let mat = regex.find(string)?;
-                                if mat.range().start == 0 {
-                                    if mat.range().end == string.len() {
-                                        // String equals search phrase
-                                        Some(stats_weight(weight))
-                                    } else {
-                                        // String starts with search phrase
-                                        Some(stats_weight(weight + 1))
-                                    }
-                                } else {
-                                    // String contains search phrase
-                                    Some(stats_weight(weight + 2))
-                                }
-                            };
-                            if let Some(weight) = regex_weight(&info.name, 0) {
-                                return Some(weight);
-                            }
-                            if let Some(weight) = regex_weight(&info.summary, 3) {
-                                return Some(weight);
-                            }
-                            if let Some(weight) = regex_weight(&info.description, 6) {
-                                return Some(weight);
-                            }
-                            None
+                            search::text_search_weight(&regex, info, nix_cli_tools)
                         });
                     let duration = start.elapsed();
                     log::info!(
@@ -1761,33 +1757,47 @@ impl App {
 
         if !self.pending_operations.is_empty() {
             let mut section = widget::settings::section().title(fl!("pending"));
-            for (_id, (op, progress)) in self.pending_operations.iter().rev() {
-                section = section.add(widget::column![
-                    widget::determinate_linear(*progress)
-                        .width(Length::Fill)
-                        .girth(progress_bar_height),
-                    widget::space::vertical().height(space_xs),
-                    widget::text(op.pending_text((*progress * 100.0) as i32)),
-                ]);
+            for (id, (op, progress)) in self.pending_operations.iter().rev() {
+                let mut column = widget::column::with_capacity(5)
+                    .push(
+                        widget::determinate_linear(*progress)
+                            .width(Length::Fill)
+                            .girth(progress_bar_height),
+                    )
+                    .push(widget::space::vertical().height(space_xs))
+                    .push(widget::text(op.pending_text((*progress * 100.0) as i32)));
+                if let Some(status) = self.operation_status.get(id) {
+                    column = column.extend(self.operation_status_view(*id, status, true));
+                }
+                section = section.add(column);
             }
             children.push(section.into());
         }
 
         if !self.failed_operations.is_empty() {
             let mut section = widget::settings::section().title(fl!("failed"));
-            for (_id, (op, progress, error)) in self.failed_operations.iter().rev() {
-                section = section.add(widget::column::with_children([
+            for (id, (op, progress, error)) in self.failed_operations.iter().rev() {
+                let mut column = widget::column::with_children([
                     widget::text(op.pending_text((*progress * 100.0) as i32)).into(),
                     widget::text(error).into(),
-                ]));
+                ]);
+                if let Some(status) = self.operation_status.get(id) {
+                    column = column.extend(self.operation_status_view(*id, status, false));
+                }
+                section = section.add(column);
             }
             children.push(section.into());
         }
 
         if !self.complete_operations.is_empty() {
             let mut section = widget::settings::section().title(fl!("complete"));
-            for (_id, op) in self.complete_operations.iter().rev() {
-                section = section.add(widget::text(op.completed_text()));
+            for (id, op) in self.complete_operations.iter().rev() {
+                let mut column =
+                    widget::column::with_children([widget::text(op.completed_text()).into()]);
+                if let Some(status) = self.operation_status.get(id) {
+                    column = column.extend(self.operation_status_view(*id, status, false));
+                }
+                section = section.add(column);
             }
             children.push(section.into());
         }
@@ -1799,6 +1809,71 @@ impl App {
         widget::column::with_children(children)
             .spacing(space_m)
             .into()
+    }
+
+    /// Vinous: an operation's current activity, Cancel while it is offered,
+    /// and its log one click away.
+    fn operation_status_view<'a>(
+        &'a self,
+        id: u64,
+        status: &'a OperationStatus,
+        running: bool,
+    ) -> Vec<Element<'a, Message>> {
+        let cosmic_theme::Spacing { space_xs, .. } = theme::spacing();
+        let mut children = Vec::with_capacity(3);
+        if running && !status.activity.is_empty() {
+            children.push(widget::text::caption(status.activity.as_str()).into());
+        }
+        let mut buttons = Vec::with_capacity(2);
+        if running && status.cancellable && !status.cancel.is_cancelled() {
+            buttons.push(
+                widget::button::standard(fl!("cancel"))
+                    .on_press(Message::PendingCancel(id))
+                    .into(),
+            );
+        }
+        if !status.log.is_empty() {
+            buttons.push(
+                widget::button::text(if status.show_log {
+                    fl!("hide-log")
+                } else {
+                    fl!("show-log")
+                })
+                .on_press(Message::ToggleOperationLog(id))
+                .into(),
+            );
+        }
+        if !buttons.is_empty() {
+            children.push(widget::row::with_children(buttons).spacing(space_xs).into());
+        }
+        if status.show_log {
+            // The last lines; the whole log of a big rebuild is too much text
+            // for one widget.
+            const SHOWN: usize = 300;
+            let skip = status.log.len().saturating_sub(SHOWN);
+            let text = status
+                .log
+                .iter()
+                .skip(skip)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            children.push(
+                widget::container(
+                    widget::scrollable(widget::text::monotext(text).size(12))
+                        .height(Length::Fixed(240.0)),
+                )
+                .class(theme::Container::Card)
+                .padding(space_xs)
+                .into(),
+            );
+        }
+        children
+    }
+
+    /// Vinous: why Nix apps can't be installed or removed (vinous.toml).
+    pub fn nix_blocked(&self) -> Option<String> {
+        self.backends.get(&BackendName::Nix)?.blocked()
     }
 
     fn release_notes(&self, index: usize) -> Element<'_, Message> {
@@ -2173,6 +2248,7 @@ impl Application for App {
             progress_operations: BTreeSet::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
+            operation_status: BTreeMap::new(),
             repos_changing: Vec::new(),
             // XX must be a named id or responsive widget will discard the state
             scrollable_id: widget::Id::new("store-scrollable"),
@@ -2467,6 +2543,8 @@ impl Application for App {
                     .title(fl!("uninstall-app", name = info.name.as_str()))
                     .body(if is_flatpak {
                         fl!("uninstall-app-flatpak-warning", name = info.name.as_str())
+                    } else if *backend_name == BackendName::Nix {
+                        fl!("nix-uninstall-warning", name = info.name.as_str())
                     } else {
                         fl!("uninstall-app-warning", name = info.name.as_str())
                     })
@@ -2942,11 +3020,17 @@ impl Application for App {
             let id = *id;
             let backend_opt = self.backends.get(&op.backend_name).cloned();
             let op = op.clone();
+            let cancel = self
+                .operation_status
+                .get(&id)
+                .map(|status| status.cancel.clone())
+                .unwrap_or_default();
 
             struct Wrapper {
                 backend: Option<Arc<dyn Backend>>,
                 operation: Operation,
                 id: u64,
+                cancel: CancelToken,
             }
 
             impl Hash for Wrapper {
@@ -2960,15 +3044,18 @@ impl Application for App {
                     backend: backend_opt.clone(),
                     operation: op.clone(),
                     id,
+                    cancel,
                 },
                 |Wrapper {
                      backend,
                      operation: op,
                      id,
+                     cancel,
                  }| {
                     let backend_opt = backend.clone();
                     let op = op.clone();
                     let id = *id;
+                    let cancel = cancel.clone();
                     stream::channel(
                         16,
                         move |msg_tx: futures::channel::mpsc::Sender<Message>| async move {
@@ -2977,19 +3064,21 @@ impl Application for App {
                                 Some(backend) => {
                                     let on_progress = {
                                         let msg_tx = msg_tx.clone();
-                                        Box::new(move |progress| {
+                                        Box::new(move |update| {
+                                            let message = match update {
+                                                OperationUpdate::Progress(progress) => {
+                                                    Message::PendingProgress(id, progress)
+                                                }
+                                                update => Message::PendingUpdate(id, update),
+                                            };
                                             let _ = futures::executor::block_on(async {
-                                                msg_tx
-                                                    .lock()
-                                                    .await
-                                                    .send(Message::PendingProgress(id, progress))
-                                                    .await
+                                                msg_tx.lock().await.send(message).await
                                             });
                                         })
                                     };
                                     let msg_tx = msg_tx.clone();
                                     tokio::task::spawn_blocking(move || {
-                                        match backend.operation(&op, on_progress) {
+                                        match backend.operation_with(&op, on_progress, cancel) {
                                             Ok(()) => Ok(()),
                                             Err(err) => {
                                                 match err.downcast_ref::<RepositoryRemoveError>() {
@@ -3170,4 +3259,94 @@ pub fn abortable_blocking_task(
             }
         })
     })
+}
+
+/// Vinous: load and search times of the real Nix index (PROGRESS 5.19).
+/// VINOUS_NIX_INDEX=<index.json.zst> cargo test --release -- --ignored --nocapture nix_index_timing
+#[cfg(all(test, feature = "nix"))]
+mod nix_measure {
+    use super::*;
+    use crate::backend::nix::{Index, Nix, PkexecRunner, index_cache};
+
+    fn rss_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    #[ignore]
+    fn nix_index_timing() {
+        let path = std::env::var("VINOUS_NIX_INDEX").expect("VINOUS_NIX_INDEX");
+        let path = Path::new(&path);
+        let rss0 = rss_kib();
+        let start = Instant::now();
+        let index = Index::from_zstd_file(path).unwrap();
+        let parsed = start.elapsed();
+        let cache = index_cache(&index, "en");
+        let built = start.elapsed();
+        let packages = index.packages.len();
+        drop(index);
+        let rss1 = rss_kib();
+        println!(
+            "index: {packages} packages; zstd+json {parsed:?}; + cache {built:?}; RSS +{} MiB (cache only)",
+            (rss1.saturating_sub(rss0)) / 1024
+        );
+        drop(cache);
+
+        // as the app does it: the backend, then update_apps' map
+        let start = Instant::now();
+        let mut nix = Nix::with_paths(
+            "en",
+            path,
+            Path::new("/nonexistent/vinous.toml"),
+            Arc::new(PkexecRunner),
+        )
+        .unwrap();
+        backend::Backend::load_caches(&mut nix, false).unwrap();
+        let nix: Arc<dyn Backend> = Arc::new(nix);
+        let loaded = start.elapsed();
+        let mut apps = Apps::new();
+        for (id, info) in nix.info_caches()[0].infos.iter() {
+            apps.entry(id.clone()).or_default().push(AppEntry {
+                backend_name: BackendName::Nix,
+                info: info.clone(),
+                installed: false,
+            });
+        }
+        println!(
+            "backend load_caches {loaded:?}; with the apps map {:?}; RSS now {} MiB",
+            start.elapsed(),
+            rss_kib() / 1024
+        );
+        let mut backends = Backends::new();
+        backends.insert(BackendName::Nix, nix);
+
+        for query in ["gimp", "editor", "python", "e", "zzzzqx"] {
+            for cli in [false, true] {
+                let regex = regex::RegexBuilder::new(&regex::escape(query))
+                    .case_insensitive(true)
+                    .build()
+                    .unwrap();
+                let mut times = Vec::new();
+                let mut count = 0;
+                for _ in 0..5 {
+                    let start = Instant::now();
+                    let results = App::generic_search(&apps, &backends, |_id, info, _| {
+                        search::text_search_weight(&regex, info, cli)
+                    });
+                    times.push(start.elapsed());
+                    count = results.len();
+                }
+                times.sort();
+                println!(
+                    "search {query:?} cli={cli}: {count} results, median {:?} (min {:?}, max {:?})",
+                    times[2], times[0], times[4]
+                );
+            }
+        }
+    }
 }

@@ -29,6 +29,9 @@ impl AppTheme {
 pub struct Config {
     pub app_theme: AppTheme,
     pub update_check_interval_minutes: u64,
+    /// Vinous: Nix search also shows command-line tools (packages without
+    /// a desktop entry)
+    pub nix_cli_tools: bool,
 }
 
 impl Default for Config {
@@ -36,6 +39,7 @@ impl Default for Config {
         Self {
             app_theme: AppTheme::System,
             update_check_interval_minutes: 60,
+            nix_cli_tools: false,
         }
     }
 }

@@ -8,13 +8,18 @@ use std::{
     time::Instant,
 };
 
-use crate::{AppId, AppInfo, AppstreamCache, GStreamerCodec, Operation};
+use crate::{
+    AppId, AppInfo, AppstreamCache, GStreamerCodec, Operation,
+    operation::{CancelToken, OperationUpdate},
+};
 
 /// Enum representing the available backend types
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BackendName {
     FlatpakUser,
     FlatpakSystem,
+    /// Vinous: nixpkgs apps installed system-wide through /etc/nixos/vinous.toml
+    Nix,
     Packagekit,
     Pkgar,
     RpmOstree,
@@ -26,6 +31,7 @@ impl BackendName {
         match self {
             BackendName::FlatpakUser => "flatpak-user",
             BackendName::FlatpakSystem => "flatpak-system",
+            BackendName::Nix => "nix",
             BackendName::Packagekit => "packagekit",
             BackendName::Pkgar => "pkgar",
             BackendName::RpmOstree => "rpm-ostree",
@@ -51,6 +57,7 @@ impl std::str::FromStr for BackendName {
         match s {
             "flatpak-user" => Ok(BackendName::FlatpakUser),
             "flatpak-system" => Ok(BackendName::FlatpakSystem),
+            "nix" => Ok(BackendName::Nix),
             "packagekit" => Ok(BackendName::Packagekit),
             "pkgar" => Ok(BackendName::Pkgar),
             "rpm-ostree" => Ok(BackendName::RpmOstree),
@@ -61,6 +68,15 @@ impl std::str::FromStr for BackendName {
 
 #[cfg(feature = "flatpak")]
 mod flatpak;
+
+#[cfg(feature = "nix")]
+pub mod nix;
+
+/// The Nix backend's source (kept outside the feature so search can name it).
+pub const NIX_SOURCE_ID: &str = "nixpkgs";
+/// The freedesktop category the Nix backend gives packages without a desktop
+/// entry: search shows them only with "Command-line tools" on.
+pub const NIX_CLI_CATEGORY: &str = "ConsoleOnly";
 
 #[cfg(feature = "packagekit")]
 mod packagekit;
@@ -97,6 +113,24 @@ pub trait Backend: fmt::Debug + Send + Sync {
         op: &Operation,
         f: Box<dyn FnMut(f32) + 'static>,
     ) -> Result<(), Box<dyn Error>>;
+    /// Vinous: an operation with activity, log and cancel. Backends without
+    /// them report progress only and ignore the cancel.
+    fn operation_with(
+        &self,
+        op: &Operation,
+        mut f: Box<dyn FnMut(OperationUpdate) + Send + 'static>,
+        _cancel: CancelToken,
+    ) -> Result<(), Box<dyn Error>> {
+        self.operation(
+            op,
+            Box::new(move |progress| f(OperationUpdate::Progress(progress))),
+        )
+    }
+    /// Vinous: why this backend can't install or remove anything right now
+    /// (the Nix backend: /etc/nixos/vinous.toml doesn't parse).
+    fn blocked(&self) -> Option<String> {
+        None
+    }
 }
 
 // BTreeMap for stable sort order
@@ -137,6 +171,34 @@ pub fn backends<'a>(
 
             backends.push(rx)
         }
+    }
+
+    #[cfg(feature = "nix")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let locale = locale.to_owned();
+
+        tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            log::info!("adding nix backend");
+            _ = tx.send(match nix::Nix::new(&locale) {
+                Ok(backend) => {
+                    let backend: Arc<dyn Backend> = Arc::new(backend);
+                    log::info!(
+                        "initialized {} backend in {:?}",
+                        BackendName::Nix,
+                        start.elapsed()
+                    );
+                    Some((BackendName::Nix, backend))
+                }
+                Err(err) => {
+                    log::warn!("failed to load {} backend: {}", BackendName::Nix, err);
+                    None
+                }
+            });
+        });
+
+        backends.push(rx)
     }
 
     #[cfg(feature = "packagekit")]

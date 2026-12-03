@@ -1,4 +1,10 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{AppId, AppInfo, backend::BackendName};
 
@@ -17,6 +23,36 @@ pub struct Operation {
     pub backend_name: BackendName,
     pub package_ids: Vec<AppId>,
     pub infos: Vec<Arc<AppInfo>>,
+}
+
+/// Vinous: what a running operation reports besides its progress, for the
+/// progress view (spec 5.4 "Progress, not a freeze").
+#[derive(Clone, Debug, PartialEq)]
+pub enum OperationUpdate {
+    /// 0 to 100
+    Progress(f32),
+    /// What it is doing now ("Downloading gimp-3.0.4")
+    Activity(String),
+    /// One line for the log (one click away)
+    Log(String),
+    /// Whether Cancel is offered (false once the switch has started)
+    Cancellable(bool),
+}
+
+/// Vinous: asks a running operation to stop. The backend decides what that
+/// means (the Nix backend writes `cancel` to the root helper's stdin, which
+/// honours it only before the switch).
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

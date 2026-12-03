@@ -26,9 +26,9 @@ use rayon::slice::ParallelSliceMut;
 use crate::backend::BackendName;
 use crate::explore::ExplorePage;
 use crate::nav::NavPage;
-use crate::operation::{Operation, OperationKind, RepositoryAdd};
+use crate::operation::{Operation, OperationKind, OperationUpdate, RepositoryAdd};
 use crate::search::{apply_icons_to_results, preserve_icons_from};
-use crate::{App, DialogPage, GStreamerExitCode, Message, Mode};
+use crate::{App, DialogPage, GStreamerExitCode, Message, Mode, fl};
 
 impl App {
     pub fn handle_update(&mut self, message: Message) -> Task<Message> {
@@ -517,6 +517,40 @@ impl App {
                 }
 
                 return Task::batch(tasks);
+            }
+            Message::PendingUpdate(id, update) => {
+                if let Some(status) = self.operation_status.get_mut(&id) {
+                    match update {
+                        OperationUpdate::Activity(activity) => status.activity = activity,
+                        OperationUpdate::Log(line) => {
+                            if status.log.len() >= crate::OPERATION_LOG_LINES {
+                                status.log.pop_front();
+                            }
+                            status.log.push_back(line);
+                        }
+                        OperationUpdate::Cancellable(cancellable) => {
+                            status.cancellable = cancellable
+                        }
+                        OperationUpdate::Progress(_) => {}
+                    }
+                }
+            }
+            Message::PendingCancel(id) => {
+                if let Some(status) = self.operation_status.get_mut(&id) {
+                    status.cancel.cancel();
+                    status.activity = fl!("cancelling");
+                }
+            }
+            Message::ToggleOperationLog(id) => {
+                if let Some(status) = self.operation_status.get_mut(&id) {
+                    status.show_log = !status.show_log;
+                }
+            }
+            Message::NixCliTools(nix_cli_tools) => {
+                config_set!(nix_cli_tools, nix_cli_tools);
+                if self.search_results.is_some() {
+                    return self.search();
+                }
             }
             Message::PendingProgress(id, new_progress) => {
                 if let Some((_, progress)) = self.pending_operations.get_mut(&id) {
