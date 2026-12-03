@@ -337,6 +337,8 @@ pub enum Message {
     ToggleOperationLog(u64),
     /// Vinous: the "Command-line tools" switch of Nix search
     NixCliTools(bool),
+    /// Vinous: vinous.toml changed since the Nix backend read it: reload it
+    NixChanged,
     RepositoryAdd(BackendName, Vec<RepositoryAdd>),
     RepositoryAddDialog(BackendName),
     RepositoryRemove(BackendName, Vec<RepositoryRemove>),
@@ -473,6 +475,8 @@ pub struct App {
     pub complete_operations: BTreeMap<u64, Operation>,
     pub failed_operations: BTreeMap<u64, (Operation, f32, String)>,
     pub operation_status: BTreeMap<u64, OperationStatus>,
+    /// Vinous: search again once the reloaded Nix backend is in `apps`
+    pub nix_search_pending: bool,
     pub repos_changing: Vec<(BackendName, String, bool)>,
     pub scrollable_id: widget::Id,
     pub scroll_views: HashMap<ScrollContext, scrollable::Viewport>,
@@ -1143,6 +1147,9 @@ impl App {
             addons,
             addons_view_more: false,
         });
+        if backend_name == BackendName::Nix {
+            return Task::batch([self.update_scroll(), self.nix_recheck()]);
+        }
         self.update_scroll()
     }
 
@@ -1876,6 +1883,69 @@ impl App {
         self.backends.get(&BackendName::Nix)?.blocked()
     }
 
+    /// Vinous: a new Nix backend (it reads the "Command-line tools" switch
+    /// and vinous.toml), loaded on a blocking task; it replaces the old one
+    /// through BackendUpdate, which refreshes installed and `apps`.
+    fn reload_nix(&self) -> Task<Message> {
+        #[cfg(feature = "nix")]
+        {
+            let locale = self.locale.clone();
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut nix = match backend::nix::Nix::new(&locale) {
+                            Ok(nix) => nix,
+                            Err(err) => {
+                                log::warn!("failed to reload the nix backend: {err}");
+                                return action::none();
+                            }
+                        };
+                        if let Err(err) = backend::Backend::load_caches(&mut nix, false) {
+                            log::error!("failed to reload the nix backend: {err}");
+                            return action::none();
+                        }
+                        let nix: Arc<dyn Backend> = Arc::new(nix);
+                        // the index's parse buffers go back (as after the
+                        // first load of all backends)
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
+                        action::app(Message::BackendUpdate(BackendName::Nix, nix))
+                    })
+                    .await
+                    .unwrap_or(action::none())
+                },
+                |x| x,
+            )
+        }
+        #[cfg(not(feature = "nix"))]
+        Task::none()
+    }
+
+    /// Vinous: has vinous.toml changed since the Nix backend read it (a hand
+    /// edit while Center is open)? A stat, and a read only if it changed, on
+    /// a blocking task; a change reloads the backend.
+    fn nix_recheck(&self) -> Task<Message> {
+        let Some(nix) = self.backends.get(&BackendName::Nix).cloned() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    if nix.recheck() {
+                        action::app(Message::NixChanged)
+                    } else {
+                        action::none()
+                    }
+                })
+                .await
+                .unwrap_or(action::none())
+            },
+            |x| x,
+        )
+    }
+
     fn release_notes(&self, index: usize) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
             space_s, space_xxs, ..
@@ -2249,6 +2319,7 @@ impl Application for App {
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
             operation_status: BTreeMap::new(),
+            nix_search_pending: false,
             repos_changing: Vec::new(),
             // XX must be a named id or responsive widget will discard the state
             scrollable_id: widget::Id::new("store-scrollable"),
@@ -2321,6 +2392,8 @@ impl Application for App {
             }
         }
 
+        // Vinous: the Nix backend reads the "Command-line tools" switch
+        backend::NIX_CLI_TOOLS.store(app.config.nix_cli_tools, atomic::Ordering::SeqCst);
         let command = Task::batch([
             app.update_title(),
             app.update_backends(false),
@@ -2411,6 +2484,9 @@ impl Application for App {
             self.category_results = None;
             self.category_load_start = Some(Instant::now());
             commands.push(self.categories(categories));
+        }
+        if let Some(NavPage::Installed) = self.nav_model.active_data::<NavPage>() {
+            commands.push(self.nix_recheck());
         }
         if let Some(NavPage::Updates) = self.nav_model.active_data::<NavPage>()
             && self.updates.is_some()
@@ -3282,33 +3358,25 @@ mod nix_measure {
     fn nix_index_timing() {
         let path = std::env::var("VINOUS_NIX_INDEX").expect("VINOUS_NIX_INDEX");
         let path = Path::new(&path);
-        let rss0 = rss_kib();
-        let start = Instant::now();
-        let index = Index::from_zstd_file(path).unwrap();
-        let parsed = start.elapsed();
-        let cache = index_cache(&index, "en");
-        let built = start.elapsed();
-        let packages = index.packages.len();
-        drop(index);
-        let rss1 = rss_kib();
-        println!(
-            "index: {packages} packages; zstd+json {parsed:?}; + cache {built:?}; RSS +{} MiB (cache only)",
-            (rss1.saturating_sub(rss0)) / 1024
-        );
-        drop(cache);
+        let cli_tools = std::env::var("VINOUS_NIX_CLI").is_ok_and(|v| v == "1");
 
-        // as the app does it: the backend, then update_apps' map
+        // First, from a clean process: what the app keeps, the backend
+        // (attrs + AppInfos) and update_apps' map. VINOUS_NIX_CLI=1 is the
+        // switch on (and what the first version always loaded).
+        let rss0 = rss_kib();
         let start = Instant::now();
         let mut nix = Nix::with_paths(
             "en",
             path,
             Path::new("/nonexistent/vinous.toml"),
             Arc::new(PkexecRunner),
+            cli_tools,
         )
         .unwrap();
         backend::Backend::load_caches(&mut nix, false).unwrap();
         let nix: Arc<dyn Backend> = Arc::new(nix);
         let loaded = start.elapsed();
+        let infos = nix.info_caches()[0].infos.len();
         let mut apps = Apps::new();
         for (id, info) in nix.info_caches()[0].infos.iter() {
             apps.entry(id.clone()).or_default().push(AppEntry {
@@ -3317,11 +3385,30 @@ mod nix_measure {
                 installed: false,
             });
         }
+        let with_apps = start.elapsed();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
+        }
         println!(
-            "backend load_caches {loaded:?}; with the apps map {:?}; RSS now {} MiB",
-            start.elapsed(),
-            rss_kib() / 1024
+            "command-line tools {}: {infos} AppInfos; load_caches {loaded:?}, with the apps map {with_apps:?}; RSS of backend + apps map +{:.1} MiB",
+            if cli_tools { "on" } else { "off" },
+            rss_kib().saturating_sub(rss0) as f64 / 1024.0
         );
+
+        // the parse and a full cache on their own
+        let start = Instant::now();
+        let index = Index::from_zstd_file(path).unwrap();
+        let parsed = start.elapsed();
+        let cache = index_cache(&index, "en", |_| true);
+        println!(
+            "index: {} packages; zstd+json {parsed:?}; + full cache {:?}",
+            index.packages.len(),
+            start.elapsed()
+        );
+        drop(cache);
+        drop(index);
+
         let mut backends = Backends::new();
         backends.insert(BackendName::Nix, nix);
 

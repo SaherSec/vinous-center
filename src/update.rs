@@ -298,6 +298,9 @@ impl App {
             Message::AppsUpdated(apps, category_index) => {
                 self.apps = apps;
                 self.category_index = category_index;
+                // Vinous: the "Command-line tools" switch reloaded the Nix backend
+                let nix_search =
+                    std::mem::take(&mut self.nix_search_pending) && self.search_results.is_some();
 
                 // Update selected sources (lightweight, stays on main thread)
                 {
@@ -315,7 +318,7 @@ impl App {
 
                 let mut commands = Vec::new();
                 //TODO: search not done if item is selected because that would clear selection
-                if self.search_active && self.selected_opt.is_none() {
+                if (self.search_active || nix_search) && self.selected_opt.is_none() {
                     // Update search if active
                     commands.push(self.search());
                 }
@@ -444,6 +447,10 @@ impl App {
             }
             Message::PendingComplete(id) => {
                 log::debug!("pending complete {id}");
+                let nix_op = self
+                    .pending_operations
+                    .get(&id)
+                    .is_some_and(|(op, _)| op.backend_name == BackendName::Nix);
                 if let Some((op, _)) = self.pending_operations.remove(&id) {
                     for (package_id, info) in op.package_ids.iter().zip(op.infos.iter()) {
                         self.waiting_installed.push((
@@ -481,6 +488,11 @@ impl App {
                     tasks.push(self.update_backend_installed(name.clone(), backend.clone()));
                     tasks.push(self.update_backend_updates(name, backend));
                 }
+                // Vinous: an app installed without a desktop entry needs its
+                // AppInfo, which a reload of the Nix backend materialises
+                if nix_op {
+                    tasks.push(self.reload_nix());
+                }
 
                 return Task::batch(tasks);
             }
@@ -489,6 +501,10 @@ impl App {
             }
             Message::PendingError(id, err) => {
                 log::warn!("operation {id} failed: {err}");
+                let nix_op = self
+                    .pending_operations
+                    .get(&id)
+                    .is_some_and(|(op, _)| op.backend_name == BackendName::Nix);
                 if let Some((op, progress)) = self.pending_operations.remove(&id) {
                     self.failed_operations.insert(id, (op, progress, err));
                     self.dialog_pages.push_back(DialogPage::FailedOperation(id));
@@ -514,6 +530,11 @@ impl App {
                 for (name, backend) in self.backends.clone() {
                     tasks.push(self.update_backend_installed(name.clone(), backend.clone()));
                     tasks.push(self.update_backend_updates(name, backend));
+                }
+                // Vinous: an app installed without a desktop entry needs its
+                // AppInfo, which a reload of the Nix backend materialises
+                if nix_op {
+                    tasks.push(self.reload_nix());
                 }
 
                 return Task::batch(tasks);
@@ -548,9 +569,15 @@ impl App {
             }
             Message::NixCliTools(nix_cli_tools) => {
                 config_set!(nix_cli_tools, nix_cli_tools);
-                if self.search_results.is_some() {
-                    return self.search();
-                }
+                // The Nix backend has AppInfos for command-line tools only
+                // while the switch is on: reload it, then search again.
+                crate::backend::NIX_CLI_TOOLS
+                    .store(nix_cli_tools, std::sync::atomic::Ordering::SeqCst);
+                self.nix_search_pending = true;
+                return self.reload_nix();
+            }
+            Message::NixChanged => {
+                return self.reload_nix();
             }
             Message::PendingProgress(id, new_progress) => {
                 if let Some((_, progress)) = self.pending_operations.get_mut(&id) {
@@ -732,6 +759,8 @@ impl App {
                     self.queue_visible_previews(None);
                     tasks.push(self.update_scroll());
                     tasks.push(self.load_search_icons(input));
+                    // Vinous: a hand edit of vinous.toml since the last look
+                    tasks.push(self.nix_recheck());
                     return Task::batch(tasks);
                 } else {
                     log::warn!(

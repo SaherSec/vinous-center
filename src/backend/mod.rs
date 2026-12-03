@@ -72,6 +72,10 @@ mod flatpak;
 #[cfg(feature = "nix")]
 pub mod nix;
 
+/// The "Command-line tools" switch, as the Nix backend reads it when it is
+/// created (the app sets it from its config, then reloads that backend).
+pub static NIX_CLI_TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The Nix backend's source (kept outside the feature so search can name it).
 pub const NIX_SOURCE_ID: &str = "nixpkgs";
 /// The freedesktop category the Nix backend gives packages without a desktop
@@ -130,6 +134,11 @@ pub trait Backend: fmt::Debug + Send + Sync {
     /// (the Nix backend: /etc/nixos/vinous.toml doesn't parse).
     fn blocked(&self) -> Option<String> {
         None
+    }
+    /// Vinous: re-reads what `blocked()` depends on, cheaply; true when it
+    /// (or the installed list) changed, so the app reloads this backend.
+    fn recheck(&self) -> bool {
+        false
     }
 }
 

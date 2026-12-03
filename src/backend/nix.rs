@@ -13,7 +13,7 @@
 use regex::Regex;
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt, fs,
     io::{self, BufRead, BufReader, Write},
@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use super::{Backend, NIX_CLI_CATEGORY, NIX_SOURCE_ID, Package};
@@ -127,16 +127,19 @@ pub fn app_info(entry: &IndexEntry) -> AppInfo {
     }
 }
 
-/// All index entries as one cache, keyed by attribute name.
-pub fn index_cache(index: &Index, locale: &str) -> AppstreamCache {
+/// The index entries `keep` selects as one cache, keyed by attribute name.
+pub fn index_cache(
+    index: &Index,
+    locale: &str,
+    keep: impl Fn(&IndexEntry) -> bool,
+) -> AppstreamCache {
     let mut cache = AppstreamCache {
         source_id: NIX_SOURCE_ID.to_string(),
         source_name: SOURCE_NAME.to_string(),
         locale: locale.to_string(),
         ..Default::default()
     };
-    cache.infos.reserve(index.packages.len());
-    for entry in index.packages.iter() {
+    for entry in index.packages.iter().filter(|entry| keep(entry)) {
         cache
             .infos
             .insert(AppId::new(&entry.attr), Arc::new(app_info(entry)));
@@ -600,14 +603,30 @@ pub fn run_helper(
     }
 }
 
+/// What vinous.toml looked like when it was last read: its mtime and size
+/// (None: no file), and its apps (None: an error).
+type TomlStat = Option<(Option<SystemTime>, u64)>;
+
+#[derive(Debug, Default)]
+struct TomlSeen {
+    stat: TomlStat,
+    apps: Option<Vec<String>>,
+}
+
 #[derive(Debug)]
 pub struct Nix {
     locale: String,
     index_path: PathBuf,
     toml_path: PathBuf,
     runner: Arc<dyn HelperRunner>,
+    /// Off (the default): AppInfos only for desktop apps and installed ones;
+    /// on: for all of the index (the "Command-line tools" switch).
+    cli_tools: bool,
+    /// Every attribute of the index, sorted: what `knows()` checks.
+    attrs: Vec<Box<str>>,
     caches: Vec<AppstreamCache>,
     blocked: Mutex<Option<String>>,
+    seen: Mutex<Option<TomlSeen>>,
 }
 
 impl Nix {
@@ -617,6 +636,7 @@ impl Nix {
             Path::new(INDEX_PATH),
             Path::new(TOML_PATH),
             Arc::new(PkexecRunner),
+            super::NIX_CLI_TOOLS.load(Ordering::SeqCst),
         )
     }
 
@@ -625,6 +645,7 @@ impl Nix {
         index_path: &Path,
         toml_path: &Path,
         runner: Arc<dyn HelperRunner>,
+        cli_tools: bool,
     ) -> Result<Self, Box<dyn Error>> {
         if !index_path.is_file() {
             return Err(format!("no Nix index at {}", index_path.display()).into());
@@ -634,21 +655,35 @@ impl Nix {
             index_path: index_path.to_path_buf(),
             toml_path: toml_path.to_path_buf(),
             runner,
+            cli_tools,
+            attrs: Vec::new(),
             caches: Vec::new(),
             blocked: Mutex::new(None),
+            seen: Mutex::new(None),
         })
     }
 
     fn knows(&self, attr: &str) -> bool {
-        self.caches
-            .first()
-            .is_some_and(|cache| cache.infos.contains_key(&AppId::new(attr)))
+        self.attrs
+            .binary_search_by(|known| known.as_ref().cmp(attr))
+            .is_ok()
+    }
+
+    fn toml_stat(&self) -> TomlStat {
+        fs::metadata(&self.toml_path)
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()))
     }
 
     /// vinous.toml's apps; an error also blocks installs and removals.
     fn read_apps(&self) -> Result<Vec<String>, String> {
+        let stat = self.toml_stat();
         let res = read_apps(&self.toml_path, &|name| self.knows(name));
         *self.blocked.lock().unwrap_or_else(|err| err.into_inner()) = res.as_ref().err().cloned();
+        *self.seen.lock().unwrap_or_else(|err| err.into_inner()) = Some(TomlSeen {
+            stat,
+            apps: res.as_ref().ok().cloned(),
+        });
         res
     }
 }
@@ -658,11 +693,27 @@ impl Backend for Nix {
         let start = Instant::now();
         let index = Index::from_zstd_file(&self.index_path)?;
         let parsed = start.elapsed();
-        self.caches = vec![index_cache(&index, &self.locale)];
+        let mut attrs: Vec<Box<str>> = index
+            .packages
+            .iter()
+            .map(|entry| entry.attr.as_str().into())
+            .collect();
+        if !attrs.is_sorted() {
+            attrs.sort_unstable();
+        }
+        self.attrs = attrs;
+        // installed apps get an AppInfo even when they have no desktop entry
+        let installed: HashSet<String> = self.read_apps().unwrap_or_default().into_iter().collect();
+        let cli_tools = self.cli_tools;
+        self.caches = vec![index_cache(&index, &self.locale, |entry| {
+            cli_tools || entry.desktop || installed.contains(&entry.attr)
+        })];
         log::info!(
-            "nix index (nixpkgs {}): {} packages, parsed in {:?}, cache in {:?}",
+            "nix index (nixpkgs {}): {} packages, {} with an AppInfo (command-line tools {}), parsed in {:?}, cache in {:?}",
             index.nixpkgs,
             index.packages.len(),
+            self.caches[0].infos.len(),
+            if cli_tools { "on" } else { "off" },
             parsed,
             start.elapsed()
         );
@@ -773,6 +824,22 @@ impl Backend for Nix {
         .map_err(Into::into)
     }
 
+    fn recheck(&self) -> bool {
+        let stat = self.toml_stat();
+        let before = {
+            let seen = self.seen.lock().unwrap_or_else(|err| err.into_inner());
+            match seen.as_ref() {
+                Some(seen) if seen.stat == stat && stat.is_some() => return false,
+                Some(seen) if seen.stat.is_none() && stat.is_none() => return false,
+                Some(seen) => seen.apps.clone(),
+                None => None,
+            }
+        };
+        let blocked_before = self.blocked();
+        let after = self.read_apps().ok();
+        before != after || blocked_before != self.blocked()
+    }
+
     fn blocked(&self) -> Option<String> {
         self.blocked
             .lock()
@@ -836,6 +903,10 @@ mod tests {
     }
 
     fn backend(dir: &Path, toml: Option<&str>, script: &str) -> Nix {
+        backend_with(dir, toml, script, true)
+    }
+
+    fn backend_with(dir: &Path, toml: Option<&str>, script: &str, cli_tools: bool) -> Nix {
         let index_path = dir.join("nix-index.json.zst");
         fs::write(
             &index_path,
@@ -850,7 +921,7 @@ mod tests {
             dir: dir.to_path_buf(),
             script: script.to_string(),
         });
-        let mut nix = Nix::with_paths("en", &index_path, &toml_path, runner).unwrap();
+        let mut nix = Nix::with_paths("en", &index_path, &toml_path, runner, cli_tools).unwrap();
         nix.load_caches(false).unwrap();
         nix
     }
@@ -1304,6 +1375,78 @@ echo '{"vinous":"done","ok":true,"message":"Done."}'
                 &OperationUpdate::Cancellable(false)
             ]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn cached(nix: &Nix) -> Vec<String> {
+        let mut attrs: Vec<String> = nix.info_caches()[0]
+            .infos
+            .keys()
+            .map(|id| id.raw().to_string())
+            .collect();
+        attrs.sort();
+        attrs
+    }
+
+    #[test]
+    fn default_load_materialises_desktop_and_installed_only() {
+        // The switch off (the default): AppInfos only for desktop apps and
+        // what vinous.toml installs; every name is still known.
+        let dir = tmpdir("lean");
+        let toml = "apps = [\"gimp\", \"hello\"]\n";
+        let nix = backend_with(&dir, Some(toml), OK_HELPER, false);
+        assert_eq!(cached(&nix), ["gimp", "hello", "inkscape"]);
+        let installed = nix.installed().unwrap();
+        let ids: Vec<&str> = installed.iter().map(|p| p.id.raw()).collect();
+        assert_eq!(ids, ["gimp", "hello"]);
+        assert_eq!(
+            installed[1].info.summary,
+            "Program that produces a familiar, friendly greeting"
+        );
+        // a CLI tool without an AppInfo can still be installed
+        let op = Operation {
+            kind: OperationKind::Install,
+            backend_name: BackendName::Nix,
+            package_ids: vec![AppId::new("gimpPlugins.gmic")],
+            infos: vec![Arc::new(AppInfo::default())],
+        };
+        let (res, _) = run(&nix, &op, CancelToken::default(), |_, _| {});
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            read(dir.join("request")),
+            "{\"apps\":[\"gimp\",\"hello\",\"gimpPlugins.gmic\"]}\n"
+        );
+        // the switch on: all of them
+        let dir = tmpdir("lean-cli");
+        let nix = backend_with(&dir, Some(toml), OK_HELPER, true);
+        assert_eq!(
+            cached(&nix),
+            ["gimp", "gimpPlugins.gmic", "hello", "inkscape"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocked_follows_a_hand_edit() {
+        // While Center is open, a hand edit of vinous.toml is noticed by a
+        // cheap re-check (the app runs it when a Nix app page, Installed or
+        // search opens), without installed() running.
+        let dir = tmpdir("recheck");
+        let nix = backend_with(&dir, Some(SPEC_TOML), OK_HELPER, false);
+        assert_eq!(nix.blocked(), None);
+        assert!(!nix.recheck(), "nothing changed since the load");
+        fs::write(dir.join("vinous.toml"), "apps = [\n").unwrap();
+        assert!(nix.recheck());
+        assert!(nix.blocked().unwrap().contains("doesn't parse"));
+        assert!(!nix.recheck(), "unchanged file: no work");
+        fs::write(dir.join("vinous.toml"), "apps = [\"gimp\", \"hello\"]\n").unwrap();
+        assert!(nix.recheck());
+        assert_eq!(nix.blocked(), None);
+        // hello is installed now but has no AppInfo yet: a change the app
+        // answers by reloading the backend
+        fs::remove_file(dir.join("vinous.toml")).unwrap();
+        assert!(nix.recheck());
+        assert!(nix.blocked().is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 
