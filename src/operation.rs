@@ -15,6 +15,70 @@ pub enum OperationKind {
     Update,
     RepositoryAdd(Vec<RepositoryAdd>),
     RepositoryRemove(Vec<RepositoryRemove>, bool),
+    /// Vinous: the security edition on or off (the root helper's
+    /// `set-edition`, then a rebuild)
+    SetEdition(bool),
+    /// Vinous: install the system update a check showed, exactly that commit
+    /// (`update-apply`)
+    SystemUpdate { version: String, commit: String },
+    /// Vinous: back to the previous system (`rollback`)
+    SystemRollback,
+}
+
+impl OperationKind {
+    /// Vinous: a change to the whole system rather than to one app.
+    pub fn is_system(&self) -> bool {
+        matches!(
+            self,
+            Self::SetEdition(_) | Self::SystemUpdate { .. } | Self::SystemRollback
+        )
+    }
+
+    /// Vinous: the text of a system change (None for app operations).
+    fn system_text(&self, done: bool) -> Option<String> {
+        //TODO: translate
+        Some(match (self, done) {
+            (Self::SetEdition(true), false) => "Turning the security edition on".to_string(),
+            (Self::SetEdition(true), true) => "Turned the security edition on".to_string(),
+            (Self::SetEdition(false), false) => "Turning the security edition off".to_string(),
+            (Self::SetEdition(false), true) => "Turned the security edition off".to_string(),
+            (Self::SystemUpdate { version, .. }, false) => format!("Updating Vinous OS to {version}"),
+            (Self::SystemUpdate { version, .. }, true) => format!("Updated Vinous OS to {version}"),
+            (Self::SystemRollback, false) => "Rolling back to the previous system".to_string(),
+            (Self::SystemRollback, true) => "Rolled back to the previous system".to_string(),
+            _ => return None,
+        })
+    }
+}
+
+/// Vinous: what `vinous-update --check` found (through the root helper's
+/// `update-check`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SystemUpdate {
+    Available {
+        current: String,
+        version: String,
+        commit: String,
+        notes: String,
+    },
+    UpToDate {
+        current: String,
+    },
+}
+
+impl SystemUpdate {
+    /// The operation that installs exactly what the check showed.
+    pub fn apply_kind(&self) -> Option<OperationKind> {
+        match self {
+            Self::Available {
+                version, commit, ..
+            } => Some(OperationKind::SystemUpdate {
+                version: version.clone(),
+                commit: commit.clone(),
+            }),
+            Self::UpToDate { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -105,11 +169,18 @@ impl std::error::Error for RepositoryRemoveError {}
 
 impl Operation {
     pub fn pending_text(&self, progress: i32) -> String {
+        if let Some(text) = self.kind.system_text(false) {
+            return format!("{text} ({progress}%)...");
+        }
         //TODO: translate
         let verb = match &self.kind {
             OperationKind::Install => "Installing",
             OperationKind::Uninstall { .. } => "Uninstalling",
             OperationKind::Update => "Updating",
+            // handled by system_text above
+            OperationKind::SetEdition(_)
+            | OperationKind::SystemUpdate { .. }
+            | OperationKind::SystemRollback => "Changing the system:",
             OperationKind::RepositoryAdd(adds) => {
                 return format!(
                     "Adding repositories {:?} ({}%)",
@@ -132,11 +203,17 @@ impl Operation {
     }
 
     pub fn completed_text(&self) -> String {
+        if let Some(text) = self.kind.system_text(true) {
+            return text;
+        }
         //TODO: translate
         let verb = match &self.kind {
             OperationKind::Install => "Installed",
             OperationKind::Uninstall { .. } => "Uninstalled",
             OperationKind::Update => "Updated",
+            OperationKind::SetEdition(_)
+            | OperationKind::SystemUpdate { .. }
+            | OperationKind::SystemRollback => "Changed the system:",
             OperationKind::RepositoryAdd(adds) => {
                 return format!("Added repositories {:?}", RepositoryAdd::ids(adds));
             }
@@ -151,11 +228,17 @@ impl Operation {
     }
 
     pub fn failed_dialog(&self, err: &str) -> (String, String) {
+        if let Some(text) = self.kind.system_text(false) {
+            return (format!("{text} failed"), err.to_string());
+        }
         //TODO: translate
         let verb = match &self.kind {
             OperationKind::Install => "install",
             OperationKind::Uninstall { .. } => "uninstall",
             OperationKind::Update => "update",
+            OperationKind::SetEdition(_)
+            | OperationKind::SystemUpdate { .. }
+            | OperationKind::SystemRollback => "change the system:",
             OperationKind::RepositoryAdd(adds) => {
                 return (
                     "Failed to add repositories".to_string(),

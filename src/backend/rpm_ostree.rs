@@ -192,7 +192,10 @@ impl Backend for RpmOstree {
             OperationKind::Install
             | OperationKind::Uninstall { .. }
             | OperationKind::RepositoryAdd { .. }
-            | OperationKind::RepositoryRemove { .. } => {
+            | OperationKind::RepositoryRemove { .. }
+            | OperationKind::SetEdition(_)
+            | OperationKind::SystemUpdate { .. }
+            | OperationKind::SystemRollback => {
                 Err("rpm-ostree backend does not support per-package operations or repository management".into())
             }
         }

@@ -1047,6 +1047,9 @@ impl App {
                         }
                         column.into()
                     }
+                    // Vinous: the Vinous pages
+                    NavPage::Security => self.security_page(),
+                    NavPage::Environments => self.environments_page(),
                     //TODO: reduce duplication
                     NavPage::Updates => {
                         let mut column = widget::column::with_capacity(3)
@@ -1062,6 +1065,8 @@ impl App {
                                             ))
                                             .padding(title_padding),
                                         )
+                                        // Vinous: the system first
+                                        .push(self.system_updates_section())
                                         .push(
                                             widget::column::with_capacity(2)
                                                 .spacing(space_s)
@@ -1099,6 +1104,8 @@ impl App {
                                         .align_items(Alignment::Center)
                                         .padding(title_padding),
                                     );
+                                    // Vinous: the system first
+                                    column = column.push(self.system_updates_section());
                                 }
 
                                 let GridMetrics {
@@ -1200,6 +1207,8 @@ impl App {
                                         ))
                                         .padding(title_padding),
                                     )
+                                    // Vinous: the system first
+                                    .push(self.system_updates_section())
                                     .push(self.loading_indicator(&fl!("checking-for-updates")))
                                     .into();
                             }

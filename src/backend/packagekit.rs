@@ -487,6 +487,11 @@ impl Backend for Packagekit {
             OperationKind::RepositoryAdd { .. } => {
                 return Err("packagekit backend does not support adding repositories".into());
             }
+            OperationKind::SetEdition(_)
+            | OperationKind::SystemUpdate { .. }
+            | OperationKind::SystemRollback => {
+                return Err("only the Nix backend changes the system".into());
+            }
             OperationKind::RepositoryRemove { .. } => {
                 return Err("packagekit backend does not support removing repositories".into());
             }

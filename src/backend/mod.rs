@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     AppId, AppInfo, AppstreamCache, GStreamerCodec, Operation,
-    operation::{CancelToken, OperationUpdate},
+    operation::{CancelToken, OperationUpdate, SystemUpdate},
 };
 
 /// Enum representing the available backend types
@@ -139,6 +139,11 @@ pub trait Backend: fmt::Debug + Send + Sync {
     /// (or the installed list) changed, so the app reloads this backend.
     fn recheck(&self) -> bool {
         false
+    }
+    /// Vinous: is there a Vinous OS update (`vinous-update --check` through
+    /// the root helper)? Blocking; only the Nix backend can tell.
+    fn system_update_check(&self) -> Result<SystemUpdate, String> {
+        Err("This backend can't check for system updates.".to_string())
     }
 }
 

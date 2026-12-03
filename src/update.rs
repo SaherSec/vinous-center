@@ -67,6 +67,10 @@ impl App {
 
             Message::BackendUpdate(name, backend) => {
                 log::debug!("adding backend {name}");
+                if name == BackendName::Nix {
+                    // Vinous: what the pages offer follows this
+                    log::info!("nix backend loaded; blocked: {:?}", backend.blocked());
+                }
                 self.backends.insert(name.clone(), backend.clone());
 
                 if let Some(pos) = self
@@ -143,6 +147,14 @@ impl App {
                 }
             }
             Message::DialogCancel => {
+                if let Some(
+                    page @ (DialogPage::EditionOff
+                    | DialogPage::SystemRollback
+                    | DialogPage::EnvClean(_)),
+                ) = self.dialog_pages.front()
+                {
+                    log::info!("dialog cancelled: {page:?}");
+                }
                 self.dialog_pages.pop_front();
                 self.uninstall_purge_data = false;
             }
@@ -153,6 +165,24 @@ impl App {
                         backend_name,
                         package_ids: Vec::new(),
                         infos: Vec::new(),
+                    });
+                }
+                // Vinous: the questions of the Vinous pages
+                Some(DialogPage::EditionOff) => {
+                    self.system_operation(crate::page::security::edition_confirmed());
+                }
+                Some(DialogPage::SystemRollback) => {
+                    self.system_operation(crate::page::updates::rollback_kind());
+                }
+                Some(DialogPage::EnvClean(_)) => {
+                    self.vinous
+                        .env_busy
+                        .insert(String::new(), fl!("env-cleaning"));
+                    return Self::blocking(|| {
+                        Message::EnvActionDone(
+                            String::new(),
+                            crate::page::environments::EnvTool::default().clean(),
+                        )
                     });
                 }
                 Some(DialogPage::Uninstall(backend_name, id, info)) => {
@@ -262,6 +292,15 @@ impl App {
                 }
             },
             Message::Installed((backend_name, installed)) => {
+                if backend_name == BackendName::Nix {
+                    log::info!(
+                        "installed (nix): {:?}",
+                        installed
+                            .iter()
+                            .map(|(_, package)| package.id.raw())
+                            .collect::<Vec<_>>()
+                    );
+                }
                 let mut installed = match self.installed.take() {
                     Some(mut existing) => {
                         existing.retain(|(backend, _)| *backend != backend_name);
@@ -451,6 +490,12 @@ impl App {
                     .pending_operations
                     .get(&id)
                     .is_some_and(|(op, _)| op.backend_name == BackendName::Nix);
+                // Vinous: an installed update is no longer one to offer
+                if self.pending_operations.get(&id).is_some_and(|(op, _)| {
+                    matches!(op.kind, OperationKind::SystemUpdate { .. })
+                }) {
+                    self.vinous.update = crate::page::updates::UpdateState::Idle;
+                }
                 if let Some((op, _)) = self.pending_operations.remove(&id) {
                     for (package_id, info) in op.package_ids.iter().zip(op.infos.iter()) {
                         self.waiting_installed.push((
@@ -489,9 +534,11 @@ impl App {
                     tasks.push(self.update_backend_updates(name, backend));
                 }
                 // Vinous: an app installed without a desktop entry needs its
-                // AppInfo, which a reload of the Nix backend materialises
+                // AppInfo, which a reload of the Nix backend materialises;
+                // the edition may have changed (the Vinous pages' files)
                 if nix_op {
                     tasks.push(self.reload_nix());
+                    tasks.push(self.vinous_load());
                 }
 
                 return Task::batch(tasks);
@@ -535,6 +582,7 @@ impl App {
                 // AppInfo, which a reload of the Nix backend materialises
                 if nix_op {
                     tasks.push(self.reload_nix());
+                    tasks.push(self.vinous_load());
                 }
 
                 return Task::batch(tasks);
@@ -577,7 +625,183 @@ impl App {
                 return self.reload_nix();
             }
             Message::NixChanged => {
-                return self.reload_nix();
+                return Task::batch([self.reload_nix(), self.vinous_load()]);
+            }
+            Message::VinousLoad => return self.vinous_load(),
+            Message::VinousLoaded(data) => {
+                log::info!(
+                    "vinous pages: security tools {:?}; edition {:?}; edition-off list {}; environments {:?}",
+                    data.tools.as_ref().map(|groups| groups
+                        .iter()
+                        .map(|group| format!("{} ({})", group.title, group.tools.len()))
+                        .collect::<Vec<_>>()),
+                    data.edition,
+                    if data.edition_off.is_some() { "yes" } else { "no" },
+                    data.envs
+                        .as_ref()
+                        .map(|envs| envs.iter().map(|env| env.id.as_str()).collect::<Vec<_>>())
+                );
+                let had_envs = self.vinous.envs().to_vec();
+                self.vinous.data = Some(data);
+                let task = self.sync_environments_nav();
+                // vinous-env list runs only for the Environments page
+                if self.nav_model.active_data::<NavPage>() == Some(&NavPage::Environments)
+                    && (had_envs != self.vinous.envs() || self.vinous.env_status.is_none())
+                {
+                    return Task::batch([task, self.env_list()]);
+                }
+                return task;
+            }
+            Message::EditionToggle(on) => {
+                let current = match self.vinous.data.as_deref().map(|data| &data.edition) {
+                    Some(Ok(current)) => *current,
+                    _ => return Task::none(),
+                };
+                if self.nix_blocked().is_some() || self.system_change_pending() {
+                    return Task::none();
+                }
+                match crate::page::security::edition_request(current, on) {
+                    crate::page::security::EditionStep::Unchanged => {}
+                    // turning it off: the list first, then the question
+                    crate::page::security::EditionStep::Confirm => {
+                        log::info!(
+                            "security edition off: asking first, with the list: {:?}",
+                            crate::page::security::edition_off_lines(
+                                self.vinous
+                                    .data
+                                    .as_deref()
+                                    .and_then(|data| data.edition_off.as_ref())
+                            )
+                        );
+                        self.dialog_pages.push_back(DialogPage::EditionOff);
+                    }
+                    crate::page::security::EditionStep::Run(kind) => self.system_operation(kind),
+                }
+            }
+            Message::SecurityTool(attr, install) => {
+                if self.nix_blocked().is_some() || self.nix_pending(&attr).is_some() {
+                    return Task::none();
+                }
+                let tool = self.vinous.data.as_deref().and_then(|data| {
+                    data.tools.as_ref().ok()?.iter().find_map(|group| {
+                        group
+                            .tools
+                            .iter()
+                            .find(|tool| tool.attr.as_deref() == Some(attr.as_str()))
+                    })
+                });
+                let Some(info) = tool.and_then(crate::page::security::tool_app_info) else {
+                    return Task::none();
+                };
+                let id = crate::AppId::new(&attr);
+                let info = std::sync::Arc::new(info);
+                if install {
+                    return self.handle_update(Message::Operation(
+                        OperationKind::Install,
+                        BackendName::Nix,
+                        id,
+                        info,
+                    ));
+                }
+                self.dialog_pages
+                    .push_back(DialogPage::Uninstall(BackendName::Nix, id, info));
+            }
+            Message::EnvList => return self.env_list(),
+            Message::EnvListed(res) => {
+                log::info!(
+                    "environments: {:?}",
+                    res.as_ref().map(|statuses| statuses
+                        .iter()
+                        .map(|status| format!("{}={:?} {}", status.info.id, status.state, status.size))
+                        .collect::<Vec<_>>())
+                );
+                self.vinous.env_status = Some(res);
+            }
+            Message::EnvAction(env, action) => {
+                if self.vinous.env_busy.contains_key(&env) {
+                    return Task::none();
+                }
+                let tool = crate::page::environments::EnvTool::default();
+                self.vinous.env_message = None;
+                let busy = match action {
+                    crate::EnvAction::Keep => Some(fl!("env-keeping")),
+                    crate::EnvAction::Drop => Some(fl!("env-dropping")),
+                    // a terminal: nothing to wait for here
+                    crate::EnvAction::Open | crate::EnvAction::OpenWithDisplay => None,
+                };
+                if let Some(busy) = busy {
+                    self.vinous.env_busy.insert(env.clone(), busy);
+                }
+                return Self::blocking(move || {
+                    let res = match action {
+                        crate::EnvAction::Open => tool.open(&env, false).map(|()| String::new()),
+                        crate::EnvAction::OpenWithDisplay => {
+                            tool.open(&env, true).map(|()| String::new())
+                        }
+                        crate::EnvAction::Keep => tool.keep(&env),
+                        crate::EnvAction::Drop => tool.drop(&env),
+                    };
+                    Message::EnvActionDone(env, res)
+                });
+            }
+            Message::EnvActionDone(env, res) => {
+                self.vinous.env_busy.remove(&env);
+                match res {
+                    Ok(message) if message.is_empty() => {}
+                    Ok(message) | Err(message) => self.vinous.env_message = Some(message),
+                }
+                return self.env_list();
+            }
+            Message::EnvClean => {
+                if self.vinous.env_busy.contains_key("") {
+                    return Task::none();
+                }
+                self.vinous.env_message = None;
+                self.vinous
+                    .env_busy
+                    .insert(String::new(), fl!("env-clean-checking"));
+                return Self::blocking(|| {
+                    Message::EnvCleanPreview(
+                        crate::page::environments::EnvTool::default().clean_preview(),
+                    )
+                });
+            }
+            Message::EnvCleanPreview(res) => {
+                self.vinous.env_busy.remove("");
+                match res {
+                    Ok(Some(question)) => {
+                        self.dialog_pages.push_back(DialogPage::EnvClean(question));
+                    }
+                    Ok(None) => self.vinous.env_message = Some(fl!("env-clean-nothing")),
+                    Err(err) => self.vinous.env_message = Some(err),
+                }
+            }
+            Message::SystemUpdateCheck => {
+                use crate::page::updates::UpdateState;
+                if self.vinous.update == UpdateState::Checking || self.system_change_pending() {
+                    return Task::none();
+                }
+                let Some(nix) = self.backends.get(&BackendName::Nix).cloned() else {
+                    self.vinous.update = UpdateState::Checked(Err(
+                        "Vinous Center has no Nix backend on this system.".to_string(),
+                    ));
+                    return Task::none();
+                };
+                self.vinous.update = UpdateState::Checking;
+                return Self::blocking(move || Message::SystemUpdateChecked(nix.system_update_check()));
+            }
+            Message::SystemUpdateChecked(res) => {
+                self.vinous.update = crate::page::updates::UpdateState::Checked(res);
+            }
+            Message::SystemUpdateInstall => {
+                if let Some(kind) = self.vinous.update.install_kind() {
+                    self.system_operation(kind);
+                }
+            }
+            Message::SystemRollback => {
+                if !self.system_change_pending() {
+                    self.dialog_pages.push_back(DialogPage::SystemRollback);
+                }
             }
             Message::PendingProgress(id, new_progress) => {
                 if let Some((_, progress)) = self.pending_operations.get_mut(&id) {

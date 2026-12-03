@@ -617,6 +617,11 @@ impl Backend for Flatpak {
                     }
                 }
             }
+            OperationKind::SetEdition(_)
+            | OperationKind::SystemUpdate { .. }
+            | OperationKind::SystemRollback => {
+                return Err("only the Nix backend changes the system".into());
+            }
             OperationKind::RepositoryAdd(adds) => {
                 drop(tx);
                 let mut remotes = Vec::with_capacity(adds.len());

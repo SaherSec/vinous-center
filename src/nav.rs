@@ -60,6 +60,10 @@ pub enum NavPage {
     Socialize,
     Utilities,
     Applets,
+    /// Vinous: the security tools and the security-edition switch
+    Security,
+    /// Vinous: vinous-env's environments (only while the edition is on)
+    Environments,
     Installed,
     Updates,
 }
@@ -77,6 +81,8 @@ impl NavPage {
             Self::Socialize,
             Self::Utilities,
             Self::Applets,
+            Self::Security,
+            // Environments: added and removed with the edition (App)
             Self::Installed,
             Self::Updates,
         ]
@@ -94,6 +100,8 @@ impl NavPage {
             Self::Socialize => fl!("socialize"),
             Self::Utilities => fl!("utilities"),
             Self::Applets => fl!("applets"),
+            Self::Security => fl!("security-tools"),
+            Self::Environments => fl!("environments"),
             Self::Installed => fl!("installed-apps"),
             Self::Updates => fl!("updates"),
         }
@@ -127,6 +135,8 @@ impl NavPage {
             Self::Socialize => icon_cache_icon("store-socialize-symbolic", 16),
             Self::Utilities => icon_cache_icon("store-utilities-symbolic", 16),
             Self::Applets => icon_cache_icon("store-applets-symbolic", 16),
+            Self::Security => icon_cache_icon("security-high-symbolic", 16),
+            Self::Environments => icon_cache_icon("utilities-terminal-symbolic", 16),
             Self::Installed => icon_cache_icon("store-installed-symbolic", 16),
             Self::Updates => icon_cache_icon("store-updates-symbolic", 16),
         }

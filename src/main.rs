@@ -97,6 +97,9 @@ mod search;
 
 mod view;
 
+/// Vinous: Security tools, Environments, system updates
+mod page;
+
 mod update;
 
 pub const CARD_TEXT_WIDTH: u16 = 180;
@@ -379,6 +382,35 @@ pub enum Message {
     SelectPlacement(cosmic::widget::segmented_button::Entity),
     PlaceApplet(AppId),
     PreviewTick,
+    /// Vinous: read the Vinous pages' files again
+    VinousLoad,
+    VinousLoaded(Arc<page::VinousData>),
+    /// Vinous: the security-edition switch was flipped
+    EditionToggle(bool),
+    /// Vinous: install (true) or remove a security tool (its attribute)
+    SecurityTool(String, bool),
+    /// Vinous: `vinous-env list` again
+    EnvList,
+    EnvListed(Result<Vec<page::environments::EnvStatus>, String>),
+    EnvAction(String, EnvAction),
+    EnvActionDone(String, Result<String, String>),
+    /// Vinous: Clean up (asks first, with what it would delete)
+    EnvClean,
+    EnvCleanPreview(Result<Option<String>, String>),
+    /// Vinous: Check for updates, Install, Roll back (system)
+    SystemUpdateCheck,
+    SystemUpdateChecked(Result<operation::SystemUpdate, String>),
+    SystemUpdateInstall,
+    SystemRollback,
+}
+
+/// Vinous: what an Environments row runs (as the user, through vinous-env).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnvAction {
+    Open,
+    OpenWithDisplay,
+    Keep,
+    Drop,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -397,6 +429,12 @@ pub enum DialogPage {
     RepositoryRemove(BackendName, RepositoryRemoveError),
     Uninstall(BackendName, AppId, Arc<AppInfo>),
     Place(AppId),
+    /// Vinous: what turning the security edition off removes; asks
+    EditionOff,
+    /// Vinous: roll back the system; asks
+    SystemRollback,
+    /// Vinous: what Clean up would delete; asks
+    EnvClean(String),
 }
 
 #[derive(Clone, Debug)]
@@ -508,6 +546,8 @@ pub struct App {
     pub update_apps_scheduled: bool,
     pub uninstall_purge_data: bool,
     pub about: widget::about::About,
+    /// Vinous: Security tools, Environments, system updates
+    pub vinous: page::VinousState,
 }
 
 impl App {
@@ -1105,10 +1145,17 @@ impl App {
                         });
                     let duration = start.elapsed();
                     log::info!(
-                        "searched for {:?} in {:?}, found {} results",
+                        "searched for {:?} in {:?}, found {} results (nix: {:?})",
                         input,
                         duration,
-                        results.len()
+                        results.len(),
+                        // Vinous: which Nix packages (the VM test reads it)
+                        results
+                            .iter()
+                            .filter(|result| result.backend_name == BackendName::Nix)
+                            .take(10)
+                            .map(|result| result.id.raw())
+                            .collect::<Vec<_>>()
                     );
                     action::app(Message::SearchResults(input, results, false))
                 })
@@ -2344,6 +2391,7 @@ impl Application for App {
             update_apps_scheduled: false,
             update_apps_in_progress: false,
             uninstall_purge_data: false,
+            vinous: page::VinousState::default(),
             about: widget::about::About::default()
                 .name(fl!("app-name"))
                 .icon(widget::icon::from_name(Self::APP_ID))
@@ -2397,6 +2445,9 @@ impl Application for App {
         let command = Task::batch([
             app.update_title(),
             app.update_backends(false),
+            // Vinous: a few small files (whether the edition is on decides
+            // the Environments page)
+            app.vinous_load(),
             // Run one-time preview cache cleanup in background
             Task::perform(
                 async {
@@ -2487,6 +2538,18 @@ impl Application for App {
         }
         if let Some(NavPage::Installed) = self.nav_model.active_data::<NavPage>() {
             commands.push(self.nix_recheck());
+        }
+        // Vinous: the pages read their files again when they open
+        match self.nav_model.active_data::<NavPage>() {
+            Some(NavPage::Security) => {
+                commands.push(self.nix_recheck());
+                commands.push(self.vinous_load());
+            }
+            Some(NavPage::Environments) => {
+                commands.push(self.vinous_load());
+                commands.push(self.env_list());
+            }
+            _ => {}
         }
         if let Some(NavPage::Updates) = self.nav_model.active_data::<NavPage>()
             && self.updates.is_some()
@@ -2644,6 +2707,46 @@ impl Application for App {
                         widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                     )
             }
+            // Vinous: the edition-off list, shown before anything runs
+            DialogPage::EditionOff => {
+                let off = self
+                    .vinous
+                    .data
+                    .as_deref()
+                    .and_then(|data| data.edition_off.as_ref());
+                widget::dialog()
+                    .title(fl!("security-edition-off-title"))
+                    .body(page::security::edition_off_lines(off).join("\n\n"))
+                    .icon(widget::icon::from_name(Self::APP_ID).size(64))
+                    .primary_action(
+                        widget::button::destructive(fl!("turn-off"))
+                            .on_press(Message::DialogConfirm),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+            }
+            DialogPage::SystemRollback => widget::dialog()
+                .title(fl!("system-rollback-title"))
+                .body(fl!("system-rollback-body"))
+                .icon(widget::icon::from_name(Self::APP_ID).size(64))
+                .primary_action(
+                    widget::button::destructive(fl!("system-rollback"))
+                        .on_press(Message::DialogConfirm),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                ),
+            DialogPage::EnvClean(question) => widget::dialog()
+                .title(fl!("env-clean-title"))
+                .body(fl!("env-clean-body", question = question.as_str()))
+                .icon(widget::icon::from_name(Self::APP_ID).size(64))
+                .primary_action(
+                    widget::button::destructive(fl!("delete")).on_press(Message::DialogConfirm),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                ),
             DialogPage::Place(id) => widget::dialog()
                 .title(fl!("place-applet"))
                 .body(fl!("place-applet-desc"))

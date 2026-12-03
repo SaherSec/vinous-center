@@ -31,7 +31,7 @@ use super::{Backend, NIX_CLI_CATEGORY, NIX_SOURCE_ID, Package};
 use crate::{
     AppId, AppInfo, AppstreamCache, Operation, OperationKind,
     app_info::AppRelease,
-    operation::{CancelToken, OperationUpdate},
+    operation::{CancelToken, OperationUpdate, SystemUpdate},
 };
 
 /// The index the system ships (modules/center.nix links /share/vinous).
@@ -248,6 +248,8 @@ pub enum HelperEvent {
     Update(OperationUpdate),
     /// The switch started: no cancel from here on.
     SwitchStarted,
+    /// An action's answer (update-check: `update` or `up-to-date`)
+    Answer(serde_json::Value),
     /// The one final line.
     Done {
         ok: bool,
@@ -370,7 +372,8 @@ impl ProgressParser {
                         message: str_of("message").to_string(),
                     });
                 }
-                // update-check's answers: the Updates page's (Task 20)
+                // update-check's answers, for the Updates page
+                "update" | "up-to-date" => out.push(HelperEvent::Answer(value.clone())),
                 _ => {}
             }
             return out;
@@ -484,16 +487,17 @@ fn write_line(stdin: &Mutex<Option<ChildStdin>>, text: &str) {
     }
 }
 
-/// Runs one helper request to its end: Ok only on its `done` with ok=true,
-/// else its message. stdin stays open until the helper is done (EOF is not a
-/// cancel); a cancel writes `cancel` to it, only before the switch.
+/// Runs one helper request to its end: Ok (with the action's answers, if
+/// any) only on its `done` with ok=true, else its message. stdin stays open
+/// until the helper is done (EOF is not a cancel); a cancel writes `cancel`
+/// to it, only before the switch.
 pub fn run_helper(
     runner: &dyn HelperRunner,
     action: &str,
     request: &str,
     cancel: &CancelToken,
     on_update: &mut dyn FnMut(OperationUpdate),
-) -> Result<(), String> {
+) -> Result<Vec<serde_json::Value>, String> {
     if cancel.is_cancelled() {
         return Err("Cancelled; nothing was changed.".to_string());
     }
@@ -546,6 +550,7 @@ pub fn run_helper(
 
     let mut parser = ProgressParser::new();
     let mut done = None;
+    let mut answers = Vec::new();
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
     loop {
@@ -561,6 +566,7 @@ pub fn run_helper(
                     cancellable.store(false, Ordering::SeqCst);
                     on_update(OperationUpdate::Cancellable(false));
                 }
+                HelperEvent::Answer(answer) => answers.push(answer),
                 HelperEvent::Done { ok, message } => done = Some((ok, message)),
             }
         }
@@ -576,7 +582,7 @@ pub fn run_helper(
     }
 
     match done {
-        Some((true, _)) => Ok(()),
+        Some((true, _)) => Ok(answers),
         Some((false, message)) => Err(message),
         None => {
             let stderr = stderr_lines
@@ -790,6 +796,15 @@ impl Backend for Nix {
         mut f: Box<dyn FnMut(OperationUpdate) + Send + 'static>,
         cancel: CancelToken,
     ) -> Result<(), Box<dyn Error>> {
+        if let Some((action, request)) = system_request(&op.kind) {
+            let _busy = wait_busy(&mut *f);
+            f(OperationUpdate::Activity(
+                "Waiting for authorization".to_string(),
+            ));
+            return run_helper(&*self.runner, action, &request, &cancel, &mut *f)
+                .map(|_| ())
+                .map_err(Into::into);
+        }
         let attr = op
             .package_ids
             .first()
@@ -799,16 +814,7 @@ impl Backend for Nix {
         if !self.knows(&attr) {
             return Err(format!("{attr} is not in the Nix index; nothing was changed.").into());
         }
-        let _busy = match BUSY.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(err)) => err.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                f(OperationUpdate::Activity(
-                    "Waiting for the other change to finish".to_string(),
-                ));
-                BUSY.lock().unwrap_or_else(|err| err.into_inner())
-            }
-        };
+        let _busy = wait_busy(&mut *f);
         let current = self.read_apps()?;
         let apps = apps_after(&current, &op.kind, &attr)?;
         f(OperationUpdate::Activity(
@@ -821,6 +827,7 @@ impl Backend for Nix {
             &cancel,
             &mut *f,
         )
+        .map(|_| ())
         .map_err(Into::into)
     }
 
@@ -846,10 +853,73 @@ impl Backend for Nix {
             .unwrap_or_else(|err| err.into_inner())
             .clone()
     }
+
+    fn system_update_check(&self) -> Result<SystemUpdate, String> {
+        // no BUSY: the helper's own lock refuses a check during a change
+        let answers = run_helper(
+            &*self.runner,
+            "update-check",
+            "{}\n",
+            &CancelToken::default(),
+            &mut |_| {},
+        )?;
+        answers
+            .iter()
+            .find_map(parse_update_answer)
+            .ok_or_else(|| "vinous-update gave no answer.".to_string())
+    }
+}
+
+/// One Nix change at a time from this app (see BUSY); the activity says
+/// when it waits.
+fn wait_busy(f: &mut dyn FnMut(OperationUpdate)) -> std::sync::MutexGuard<'static, ()> {
+    match BUSY.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            f(OperationUpdate::Activity(
+                "Waiting for the other change to finish".to_string(),
+            ));
+            BUSY.lock().unwrap_or_else(|err| err.into_inner())
+        }
+    }
+}
+
+/// The helper's action and request for a change to the whole system (the
+/// security edition, an update, a rollback); None for an app operation.
+pub fn system_request(kind: &OperationKind) -> Option<(&'static str, String)> {
+    let (action, request) = match kind {
+        OperationKind::SetEdition(on) => ("set-edition", serde_json::json!({ "on": on })),
+        OperationKind::SystemUpdate { commit, .. } => {
+            ("update-apply", serde_json::json!({ "commit": commit }))
+        }
+        OperationKind::SystemRollback => ("rollback", serde_json::json!({})),
+        _ => return None,
+    };
+    let mut request = request.to_string();
+    request.push('\n');
+    Some((action, request))
+}
+
+/// update-check's answer line as a SystemUpdate.
+fn parse_update_answer(value: &serde_json::Value) -> Option<SystemUpdate> {
+    let field = |key: &str| value.get(key)?.as_str().map(str::to_string);
+    match value.get("vinous")?.as_str()? {
+        "update" => Some(SystemUpdate::Available {
+            current: field("current")?,
+            version: field("version")?,
+            commit: field("commit")?,
+            notes: field("notes").unwrap_or_default(),
+        }),
+        "up-to-date" => Some(SystemUpdate::UpToDate {
+            current: field("current")?,
+        }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{backend::BackendName, operation::OperationKind, search::text_search_weight};
     use std::{
@@ -867,7 +937,7 @@ mod tests {
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn tmpdir(name: &str) -> PathBuf {
+    pub(crate) fn tmpdir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "vinous-center-test-{}-{}-{}",
             name,
@@ -882,9 +952,9 @@ mod tests {
     /// A fake helper: a bash script run as `bash -c <script> helper <action>`
     /// with $T the test's directory, so the tests need no pkexec or root.
     #[derive(Debug)]
-    struct ScriptRunner {
-        dir: PathBuf,
-        script: String,
+    pub(crate) struct ScriptRunner {
+        pub(crate) dir: PathBuf,
+        pub(crate) script: String,
     }
 
     impl HelperRunner for ScriptRunner {
@@ -902,7 +972,7 @@ mod tests {
         }
     }
 
-    fn backend(dir: &Path, toml: Option<&str>, script: &str) -> Nix {
+    pub(crate) fn backend(dir: &Path, toml: Option<&str>, script: &str) -> Nix {
         backend_with(dir, toml, script, true)
     }
 
@@ -944,7 +1014,7 @@ mod tests {
     }
 
     /// Runs an operation, collecting its updates; `on` may react to each.
-    fn run(
+    pub(crate) fn run(
         nix: &Nix,
         op: &Operation,
         cancel: CancelToken,
@@ -967,17 +1037,17 @@ mod tests {
         (res.map_err(|e| e.to_string()), updates)
     }
 
-    fn read(path: PathBuf) -> String {
+    pub(crate) fn read(path: PathBuf) -> String {
         fs::read_to_string(&path).unwrap_or_else(|_| format!("<no {}>", path.display()))
     }
 
-    const SPEC_TOML: &str = "# Vinous Center: apps installed for everyone, and the security edition.\n\
+    pub(crate) const SPEC_TOML: &str = "# Vinous Center: apps installed for everyone, and the security edition.\n\
 # Edit here or in Vinous Center. One nixpkgs name per line; # starts a comment.\n\
 security-edition = false\n\napps = [\n  \"gimp\",\n  \"inkscape\",  # for the logo work\n]\n";
 
     /// The helper's happy path: records its action and request, then Nix's
     /// build, the switch, and done.
-    const OK_HELPER: &str = r#"
+    pub(crate) const OK_HELPER: &str = r#"
 printf '%s\n' "$1" > "$T/action"
 IFS= read -r req
 printf '%s\n' "$req" > "$T/request"
